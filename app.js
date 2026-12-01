@@ -366,9 +366,11 @@ function saveProducts() {
 // ===============================================================
 const CLOUD_SYNC_API = '/api/sync-products';
 const CLOUD_GIST_URL = 'https://api.github.com/gists/76c5b055af394e1a6b4e7f6b75f34ed4';
+const CLOUD_PRODUCTS_RAW_URL = 'https://gist.githubusercontent.com/P-chaitanya00/76c5b055af394e1a6b4e7f6b75f34ed4/raw/gnapakalu_products.json';
 let isSyncingStore = false;
+let lastCloudSyncTime = 0;
 
-async function syncStoreFromCloud(isUserInitiated = false) {
+async function syncStoreFromCloud(isUserInitiated = false, includeOwnerData = false) {
   if (isSyncingStore) return;
   isSyncingStore = true;
   try {
@@ -376,28 +378,47 @@ async function syncStoreFromCloud(isUserInitiated = false) {
     if (badge && isUserInitiated) badge.textContent = '🔄 Syncing cloud...';
 
     let cloudData = null;
+    const needOwner = includeOwnerData || isUserInitiated || (typeof isOwnerAuthenticated !== 'undefined' && isOwnerAuthenticated);
 
-    // 1. Try Vercel Serverless Function first (Returns { success: true, products: [...], orders: [...], pin: "..." })
-    try {
-      const res = await fetch(CLOUD_SYNC_API + '?t=' + Date.now(), { cache: 'no-store' });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.success) {
-          cloudData = json;
+    // 1. For normal customers, fetch ONLY products directly from GitHub Gist CDN (0 serverless/hosting bandwidth)
+    if (!needOwner) {
+      try {
+        const cacheBucket = Math.floor(Date.now() / 60000); // refreshes every 60s without hammering origin
+        const rawRes = await fetch(CLOUD_PRODUCTS_RAW_URL + '?v=' + cacheBucket);
+        if (rawRes.ok) {
+          const rawProducts = await rawRes.json();
+          if (Array.isArray(rawProducts) && rawProducts.length > 0) {
+            cloudData = { success: true, products: rawProducts };
+          }
         }
+      } catch (eRaw) {
+        console.warn('Direct Gist CDN read notice:', eRaw);
       }
-    } catch (e) {
-      console.warn('API sync endpoint fallback to Gist:', e);
     }
 
-    // 2. Direct GitHub Gist fallback
+    // 2. For Owner Portal (orders + PIN + instant uncached products) or fallback, try Serverless API
+    if (!cloudData && needOwner) {
+      try {
+        const res = await fetch(CLOUD_SYNC_API + '?t=' + Date.now(), { cache: 'no-store' });
+        if (res.ok) {
+          const json = await res.json();
+          if (json.success) {
+            cloudData = json;
+          }
+        }
+      } catch (e) {
+        console.warn('API sync endpoint fallback to Gist:', e);
+      }
+    }
+
+    // 3. Direct GitHub Gist API fallback (only if CDN & API both failed)
     if (!cloudData) {
       try {
         const gRes = await fetch(CLOUD_GIST_URL + '?t=' + Date.now(), { cache: 'no-store' });
         if (gRes.ok) {
           const gData = await gRes.json();
           const files = gData.files || {};
-          
+
           async function parseGistFile(fileObj) {
             if (!fileObj) return null;
             if (!fileObj.truncated && fileObj.content) {
@@ -416,13 +437,13 @@ async function syncStoreFromCloud(isUserInitiated = false) {
           }
 
           const p = (await parseGistFile(files['gnapakalu_products.json'])) || [];
-          const o = (await parseGistFile(files['gnapakalu_orders.json'])) || [];
-          const s = (await parseGistFile(files['gnapakalu_settings.json'])) || { pin: '1234' };
-          
+          const o = needOwner ? ((await parseGistFile(files['gnapakalu_orders.json'])) || []) : null;
+          const s = needOwner ? ((await parseGistFile(files['gnapakalu_settings.json'])) || { pin: '1234' }) : null;
+
           cloudData = {
             products: Array.isArray(p) ? p : [],
-            orders: Array.isArray(o) ? o : [],
-            pin: (s && typeof s.pin === 'string' && s.pin.trim().length >= 4) ? s.pin.trim() : '1234'
+            orders: Array.isArray(o) ? o : undefined,
+            pin: (s && typeof s.pin === 'string' && s.pin.trim().length >= 4) ? s.pin.trim() : undefined
           };
         }
       } catch (ge) {
@@ -430,45 +451,38 @@ async function syncStoreFromCloud(isUserInitiated = false) {
       }
     }
 
-    // 3. Fallback to static products.json if cloud sync returned nothing and PRODUCTS is small
+    // 4. Fallback to static products.json if cloud sync returned nothing and PRODUCTS is small
     if (!cloudData && (!PRODUCTS || PRODUCTS.length <= 6)) {
       try {
         const staticRes = await fetch('products.json?v=' + Date.now());
         if (staticRes.ok) {
           const staticProds = await staticRes.json();
           if (Array.isArray(staticProds) && staticProds.length > 0) {
-            cloudData = { products: staticProds, orders: [], pin: '7890' };
+            cloudData = { products: staticProds };
           }
         }
       } catch (se) {}
     }
 
     if (cloudData) {
-      // --- A. SYNC PRODUCTS & INVENTORY ---
+      lastCloudSyncTime = Date.now();
+
+      // --- A. SYNC PRODUCTS & INVENTORY (Cloud Authority) ---
       if (Array.isArray(cloudData.products) && cloudData.products.length > 0) {
-        const prodMap = new Map();
+        const syncedProducts = [];
+        const seenIds = new Set();
         cloudData.products.forEach(p => {
-          if (p && p.id) {
+          if (p && p.id && !seenIds.has(p.id)) {
+            seenIds.add(p.id);
             if (typeof p.stock !== 'number' || isNaN(p.stock)) p.stock = 10;
             if (p.category) {
               registerCategoryIfNew(p.category, p.gender);
             }
-            prodMap.set(p.id, p);
+            syncedProducts.push(p);
           }
         });
 
-        // Retain any locally added products that haven't reached cloud yet
-        if (Array.isArray(PRODUCTS)) {
-          PRODUCTS.forEach(p => {
-            if (p && p.id && !prodMap.has(p.id)) {
-              if (p.category) registerCategoryIfNew(p.category, p.gender);
-              prodMap.set(p.id, p);
-            }
-          });
-        }
-
-        const mergedProducts = Array.from(prodMap.values());
-        PRODUCTS = mergedProducts;
+        PRODUCTS = syncedProducts;
         try {
           localStorage.setItem('gnapakalu_products', JSON.stringify(PRODUCTS));
         } catch (errQuota) {
@@ -485,67 +499,47 @@ async function syncStoreFromCloud(isUserInitiated = false) {
         if (typeof isOwnerAuthenticated !== 'undefined' && isOwnerAuthenticated) {
           renderMgmtProductsTable();
         }
-
-        // If local products had items not yet in cloud, push merged list
-        if (mergedProducts.length > cloudData.products.length) {
-          console.log(`Pushing ${mergedProducts.length - cloudData.products.length} local un-synced products to cloud...`);
-          syncProductsToCloud(mergedProducts);
-        }
       }
 
-      // --- B. SYNC & MERGE CUSTOMER ORDERS (Cloud Authority) ---
-      const cloudOrders = Array.isArray(cloudData.orders) ? cloudData.orders : [];
+      // --- B. SYNC & MERGE CUSTOMER ORDERS (Owner Portal Only) ---
+      if (needOwner && Array.isArray(cloudData.orders)) {
+        const cloudOrders = cloudData.orders;
 
-      let localOrders = [];
-      try {
-        localOrders = JSON.parse(localStorage.getItem('gnapakalu_customer_orders') || '[]');
-      } catch (e) { localOrders = []; }
+        let localOrders = [];
+        try {
+          localOrders = JSON.parse(localStorage.getItem('gnapakalu_customer_orders') || '[]');
+        } catch (e) { localOrders = []; }
 
-      // Authoritative cloud-first sync: adopt cloudOrders
-      const orderMap = new Map();
-      cloudOrders.forEach(ord => {
-        if (ord && ord.orderId) orderMap.set(ord.orderId, ord);
-      });
+        const orderMap = new Map();
+        cloudOrders.forEach(ord => {
+          if (ord && ord.orderId) orderMap.set(ord.orderId, ord);
+        });
 
-      // Retain local orders ONLY if placed today and not yet in cloud
-      localOrders.forEach(ord => {
-        if (ord && ord.orderId && !orderMap.has(ord.orderId)) {
-          const dateStr = String(ord.orderDate || '').toLowerCase();
-          const isToday = dateStr.includes('22 oct 2026') || dateStr.includes('22/10/2026') || dateStr.includes('2026-10-22');
-          if (isToday) {
-            orderMap.set(ord.orderId, ord);
-            // Auto-persist new local order from today to cloud
-            syncSingleOrderToCloud(ord);
+        const mergedOrders = Array.from(orderMap.values());
+        mergedOrders.sort((a, b) => {
+          const timeA = new Date(a.orderDate).getTime() || 0;
+          const timeB = new Date(b.orderDate).getTime() || 0;
+          return timeB - timeA;
+        });
+
+        localStorage.setItem('gnapakalu_customer_orders', JSON.stringify(mergedOrders));
+        if (typeof updateMgmtOrdersCount === 'function') updateMgmtOrdersCount();
+        if (typeof isOwnerAuthenticated !== 'undefined' && isOwnerAuthenticated) {
+          const ordersTab = document.getElementById('mgmtTabContentOrders');
+          if (ordersTab && ordersTab.style.display !== 'none' && typeof renderMgmtOrdersTable === 'function') {
+            renderMgmtOrdersTable();
           }
-        }
-      });
-
-      const mergedOrders = Array.from(orderMap.values());
-      // Sort orders descending by order date/id
-      mergedOrders.sort((a, b) => {
-        const timeA = new Date(a.orderDate).getTime() || 0;
-        const timeB = new Date(b.orderDate).getTime() || 0;
-        return timeB - timeA;
-      });
-
-      localStorage.setItem('gnapakalu_customer_orders', JSON.stringify(mergedOrders));
-      if (typeof updateMgmtOrdersCount === 'function') updateMgmtOrdersCount();
-      if (typeof isOwnerAuthenticated !== 'undefined' && isOwnerAuthenticated) {
-        const ordersTab = document.getElementById('mgmtTabContentOrders');
-        if (ordersTab && ordersTab.style.display !== 'none' && typeof renderMgmtOrdersTable === 'function') {
-          renderMgmtOrdersTable();
         }
       }
 
       // --- C. SYNC OWNER ACCESS PIN ---
-      if (cloudData.pin && typeof cloudData.pin === 'string' && cloudData.pin.trim().length >= 4) {
+      if (needOwner && cloudData.pin && typeof cloudData.pin === 'string' && cloudData.pin.trim().length >= 4) {
         currentMgmtPin = cloudData.pin.trim();
         localStorage.setItem('gnapakalu_mgmt_pin', currentMgmtPin);
       }
 
       if (badge) badge.textContent = '🟢 LIVE CLOUD SYNCED';
       if (isUserInitiated) showToast(`Synced all products, orders, and PIN from cloud! ☁️`);
-      console.log('✅ Universal Cloud Sync Complete: Products:', PRODUCTS.length, 'Orders:', mergedOrders.length, 'PIN:', currentMgmtPin);
     }
   } catch (err) {
     console.warn('syncStoreFromCloud exception:', err);
@@ -808,7 +802,7 @@ async function initStore() {
   // If local products are missing or have only default dummy items, load static products.json immediately
   if (!PRODUCTS || PRODUCTS.length <= 6) {
     try {
-      const pRes = await fetch('products.json?v=' + Date.now());
+      const pRes = await fetch('products.json?v=20261201');
       if (pRes.ok) {
         const staticList = await pRes.json();
         if (Array.isArray(staticList) && staticList.length > 0) {
@@ -821,7 +815,7 @@ async function initStore() {
     }
   }
 
-  syncStoreFromCloud();
+  syncStoreFromCloud(false, false);
 }
 
 if (document.readyState === 'loading') {
@@ -830,19 +824,14 @@ if (document.readyState === 'loading') {
   initStore();
 }
 
-// Auto-sync when user returns to website or switches tabs
+// Auto-sync products (via free GitHub CDN) when user returns to tab after > 3 minutes
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    syncStoreFromCloud();
+    if (Date.now() - lastCloudSyncTime > 180000) {
+      syncStoreFromCloud(false, false);
+    }
   }
 });
-
-// Periodic auto-sync every 15 seconds so devices always stay synchronized live in real-time
-setInterval(() => {
-  if (document.visibilityState === 'visible') {
-    syncStoreFromCloud();
-  }
-}, 15000);
 
 // LISTENERS
 function setupEventListeners() {
@@ -969,7 +958,9 @@ function openCollectionScreen(gender, title = 'Curated Collection') {
   renderProducts();
   closeSidebarDrawer();
   window.scrollTo({ top: 0, behavior: 'smooth' });
-  syncStoreFromCloud();
+  if (Date.now() - lastCloudSyncTime > 120000) {
+    syncStoreFromCloud(false, false);
+  }
 }
 
 // 3. NAVIGATE DIRECTLY TO A SPECIFIC CATEGORY SCREEN (OPENS ONLY RELATED PRODUCTS)
@@ -2699,7 +2690,7 @@ async function syncPinFromCloud() {
 // MANAGEMENT PORTAL ENTRY POINT
 async function openManagementPortal() {
   // Sync products, orders, and owner PIN immediately before prompting
-  syncStoreFromCloud();
+  syncStoreFromCloud(false, true);
   if (isOwnerAuthenticated) {
     showPortalModal();
   } else {
@@ -2753,7 +2744,7 @@ async function verifyManagementPin(e) {
 
   // Double-check with cloud to ensure we compare with latest PIN changed from other devices
   try {
-    await syncStoreFromCloud();
+    await syncStoreFromCloud(false, true);
   } catch (errSync) {
     console.warn('PIN pre-verification sync note:', errSync);
   } finally {
@@ -2900,7 +2891,7 @@ function switchMgmtTab(tab) {
     if (ordersBtn) ordersBtn.classList.add('active');
     renderMgmtOrdersTable();
     // Silently pull fresh orders from cloud so any new customer orders appear immediately
-    syncStoreFromCloud().then(() => renderMgmtOrdersTable());
+    syncStoreFromCloud(false, true).then(() => renderMgmtOrdersTable());
   } else {
     if (listContent) listContent.style.display = 'block';
     if (listBtn) listBtn.classList.add('active');
@@ -2913,7 +2904,7 @@ async function refreshLiveOrdersFromCloud() {
   try {
     localStorage.removeItem('gnapakalu_customer_orders');
   } catch (e) {}
-  await syncStoreFromCloud(true);
+  await syncStoreFromCloud(true, true);
   renderMgmtOrdersTable();
   let count = 0;
   try { count = JSON.parse(localStorage.getItem('gnapakalu_customer_orders') || '[]').length; } catch (e) {}
