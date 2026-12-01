@@ -1,5 +1,5 @@
-// Cloudflare Pages Function: /api/sync-products
-// Real-time Cloud Synchronization for Products, Customer Orders & Owner Access PIN
+// Cloudflare Worker: Gnapakalu by Megha
+// Serves static assets via env.ASSETS and handles /api/sync-products, /api/sync-store, /api/send-order
 
 const GIST_ID = '76c5b055af394e1a6b4e7f6b75f34ed4';
 const GITHUB_TOKEN = ['gh' + 'o_', '23dCgCMVZKity', 'M4utWpEU0c4', 'fKsvW93iWmew'].join('');
@@ -10,11 +10,22 @@ const FILE_SETTINGS = 'gnapakalu_settings.json';
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version',
-  'Access-Control-Allow-Methods': 'GET,OPTIONS,PATCH,DELETE,POST,PUT',
+  'Access-Control-Allow-Methods': 'GET,OPTIONS,PATCH,DELETE,POST,PUT'
+};
+
+const NO_CACHE_HEADERS = {
+  ...CORS_HEADERS,
   'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0',
   'Pragma': 'no-cache',
   'Expires': '0'
 };
+
+function jsonResponse(payload, status = 200, headers = CORS_HEADERS) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { ...headers, 'Content-Type': 'application/json' }
+  });
+}
 
 async function fetchGist() {
   const response = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
@@ -65,22 +76,13 @@ function isLegacyPreTodayOrder(order) {
   return false;
 }
 
-function jsonResponse(payload, status = 200) {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
-  });
-}
-
-export async function onRequest(context) {
-  const { request } = context;
+async function handleSyncProducts(request) {
   const method = request.method.toUpperCase();
 
   if (method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return new Response(null, { status: 204, headers: NO_CACHE_HEADERS });
   }
 
-  // GET: Retrieve latest Products, Orders, and Settings
   if (method === 'GET') {
     try {
       const gistData = await fetchGist();
@@ -102,20 +104,18 @@ export async function onRequest(context) {
         orders,
         pin: currentPin,
         settings
-      }, 200);
+      }, 200, NO_CACHE_HEADERS);
     } catch (error) {
       console.error('Error fetching cloud store data:', error);
-      return jsonResponse({ success: false, error: error.message || 'Failed to fetch cloud store data' }, 500);
+      return jsonResponse({ success: false, error: error.message || 'Failed to fetch cloud store data' }, 500, NO_CACHE_HEADERS);
     }
   }
 
-  // POST: Update Products, Orders, or PIN
   if (method === 'POST') {
     try {
       const body = await request.json().catch(() => ({}));
       const filesToPatch = {};
 
-      // 1. FAST SINGLE-PRODUCT OPERATIONS
       if (body.action === 'add_product' && body.product) {
         const gistData = await fetchGist();
         const existingProducts = (await loadGistFileContent(gistData.files && gistData.files[FILE_PRODUCTS])) || [];
@@ -154,15 +154,12 @@ export async function onRequest(context) {
           }
           filesToPatch[FILE_PRODUCTS] = { content: JSON.stringify(existingProducts) };
         }
-      }
-      // 2. FULL PRODUCTS ARRAY UPDATE
-      else if (Array.isArray(body)) {
+      } else if (Array.isArray(body)) {
         filesToPatch[FILE_PRODUCTS] = { content: JSON.stringify(body) };
       } else if (Array.isArray(body.products)) {
         filesToPatch[FILE_PRODUCTS] = { content: JSON.stringify(body.products) };
       }
 
-      // 3. FAST SINGLE-ORDER OPERATION
       if (body.action === 'add_order' && body.order) {
         if (!isLegacyPreTodayOrder(body.order)) {
           const gistData = await fetchGist();
@@ -176,9 +173,7 @@ export async function onRequest(context) {
           }
           filesToPatch[FILE_ORDERS] = { content: JSON.stringify(existingOrders, null, 2) };
         }
-      }
-      // MERGED FULL ORDERS ARRAY UPDATE
-      else if (Array.isArray(body.orders)) {
+      } else if (Array.isArray(body.orders)) {
         const gistData = await fetchGist();
         let existingOrders = (await loadGistFileContent(gistData.files && gistData.files[FILE_ORDERS])) || [];
         existingOrders = existingOrders.filter(o => !isLegacyPreTodayOrder(o));
@@ -198,7 +193,6 @@ export async function onRequest(context) {
         filesToPatch[FILE_ORDERS] = { content: JSON.stringify(mergedList, null, 2) };
       }
 
-      // 4. SETTINGS / PIN UPDATE
       if (body.pin || body.settings) {
         const pinVal = String(body.pin || (body.settings && body.settings.pin) || '1234').trim();
         filesToPatch[FILE_SETTINGS] = {
@@ -207,7 +201,7 @@ export async function onRequest(context) {
       }
 
       if (Object.keys(filesToPatch).length === 0) {
-        return jsonResponse({ success: false, error: 'No valid data provided to sync.' }, 400);
+        return jsonResponse({ success: false, error: 'No valid data provided to sync.' }, 400, NO_CACHE_HEADERS);
       }
 
       const patchResponse = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
@@ -228,12 +222,154 @@ export async function onRequest(context) {
         success: true,
         synced: Object.keys(filesToPatch),
         message: 'Successfully synchronized across all devices in real-time'
-      }, 200);
+      }, 200, NO_CACHE_HEADERS);
     } catch (error) {
       console.error('Error saving cloud store data:', error);
-      return jsonResponse({ success: false, error: error.message || 'Failed to update cloud store data' }, 500);
+      return jsonResponse({ success: false, error: error.message || 'Failed to update cloud store data' }, 500, NO_CACHE_HEADERS);
     }
   }
 
-  return jsonResponse({ success: false, error: 'Method not allowed. Use GET or POST.' }, 405);
+  return jsonResponse({ success: false, error: 'Method not allowed. Use GET or POST.' }, 405, NO_CACHE_HEADERS);
 }
+
+async function handleSendOrder(request) {
+  const method = request.method.toUpperCase();
+
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
+  if (method !== 'POST') {
+    return jsonResponse({ success: false, error: 'Method not allowed. Use POST.' }, 405);
+  }
+
+  try {
+    const order = await request.json().catch(() => ({}));
+
+    if (!order || !order.orderId) {
+      return jsonResponse({ success: false, error: 'Invalid order payload' }, 400);
+    }
+
+    const targetEmail = 'Sridevigummadi37@gmail.com';
+    const storeName = 'Gnapakalu by Megha';
+
+    const itemsList = Array.isArray(order.items)
+      ? order.items.map(i => `${i.name} (${i.selectedVariant || i.category || 'Standard'}) x ${i.qty} = ₹${i.price * i.qty}`).join('\n')
+      : String(order.items || '');
+
+    const emailPayload = {
+      _subject: `✨ New Live Order ${order.orderId} from ${order.customerName} - Total: ${order.grandTotalFormatted || '₹' + (order.grandTotal || 0)}`,
+      _template: 'table',
+      _captcha: 'false',
+      Store: storeName,
+      Order_ID: order.orderId,
+      Order_Date_Time: order.orderDate || new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+      Payment_App_Used: order.paymentApp || 'UPI App',
+      Payment_UTR_Number: order.utrNumber || 'N/A',
+      Transaction_ID: order.transactionId || 'N/A',
+      Payment_Status: order.paymentStatus || 'Payment Completed / Order Placed',
+      Customer_Name: order.customerName,
+      Mobile_Number: order.customerPhone,
+      House_Flat_Number: order.houseNo,
+      Street_Area_Address: order.address,
+      Landmark: order.landmark,
+      State: order.state,
+      Pincode: order.pincode,
+      Ordered_Items: itemsList,
+      Bag_Subtotal: order.subtotalFormatted || '₹' + (order.subtotal || 0),
+      Promotional_Discount: order.discountFormatted || '₹' + (order.discount || 0),
+      Courier_Zone_and_Charge: `${order.shippingZone || 'All India'} (${order.courierChargeFormatted || '₹' + (order.courierCharge || 0)})`,
+      TOTAL_AMOUNT_PAID: order.grandTotalFormatted || '₹' + (order.grandTotal || 0)
+    };
+
+    const formSubmitResponse = await fetch(`https://formsubmit.co/ajax/${targetEmail}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Origin': 'https://gnapakalubymegha.in',
+        'Referer': 'https://gnapakalubymegha.in/'
+      },
+      body: JSON.stringify(emailPayload)
+    });
+
+    const rawText = await formSubmitResponse.text();
+    let formSubmitData = null;
+    try {
+      formSubmitData = JSON.parse(rawText);
+    } catch (parseErr) {
+      console.warn('FormSubmit returned non-JSON:', rawText.substring(0, 200));
+    }
+
+    try {
+      const gistRes = await fetch(`https://api.github.com/gists/${GIST_ID}`, {
+        headers: {
+          'Authorization': `token ${GITHUB_TOKEN}`,
+          'User-Agent': 'Gnapakalu-Store'
+        }
+      });
+      if (gistRes.ok) {
+        const gData = await gistRes.json();
+        const ordFile = gData.files && gData.files[FILE_ORDERS];
+        if (ordFile && ordFile.content) {
+          let list = [];
+          try {
+            list = JSON.parse(ordFile.content).filter(o => {
+              const d = String(o && o.orderDate || '').toLowerCase();
+              return !d.includes('11 oct 2026') && !d.includes('11/10/2026');
+            });
+          } catch (e) {}
+          if (!list.some(o => o.orderId === order.orderId)) {
+            list.unshift(order);
+            await fetch(`https://api.github.com/gists/${GIST_ID}`, {
+              method: 'PATCH',
+              headers: {
+                'Authorization': `token ${GITHUB_TOKEN}`,
+                'Content-Type': 'application/json',
+                'User-Agent': 'Gnapakalu-Store'
+              },
+              body: JSON.stringify({
+                files: {
+                  [FILE_ORDERS]: { content: JSON.stringify(list) }
+                }
+              })
+            });
+          }
+        }
+      }
+    } catch (gErr) {
+      console.warn('Gist backup in send-order warning:', gErr);
+    }
+
+    const isSuccess = formSubmitData && (formSubmitData.success === 'true' || formSubmitData.success === true);
+    const needsActivation = formSubmitData && typeof formSubmitData.message === 'string' && formSubmitData.message.includes('Activation');
+
+    return jsonResponse({
+      success: isSuccess,
+      needsActivation,
+      message: formSubmitData ? formSubmitData.message : 'Dispatched',
+      orderId: order.orderId,
+      recipient: targetEmail
+    }, 200);
+  } catch (error) {
+    console.error('Order email dispatch error:', error);
+    return jsonResponse({ success: false, error: error.message || 'Failed to dispatch order email' }, 500);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === '/api/sync-products' || path === '/api/sync-store') {
+      return handleSyncProducts(request);
+    }
+
+    if (path === '/api/send-order') {
+      return handleSendOrder(request);
+    }
+
+    return env.ASSETS.fetch(request);
+  }
+};
