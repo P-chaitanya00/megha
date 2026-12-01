@@ -854,6 +854,15 @@ function setupEventListeners() {
       if (searchQuery) {
         openCollectionScreen('all', `Search Results for "${searchQuery}"`);
       } else if (currentScreen === 'catalog') {
+        const heading = document.getElementById('collectionHeading');
+        if (heading) {
+          if (activeCategoryFilter === 'all') {
+            heading.textContent = 'All Handcrafted Creations';
+          } else {
+            const meta = ALL_CATEGORIES.find(c => matchesCategory(c.name, activeCategoryFilter));
+            heading.textContent = meta ? (meta.label || meta.name) : activeCategoryFilter;
+          }
+        }
         renderProducts();
       }
     });
