@@ -789,17 +789,21 @@ async function initStore() {
       if (p && p.category) registerCategoryIfNew(p.category, p.gender);
     });
   }
-  renderHomeCategories();
-  renderCategoryQuickGrid();
-  renderProducts();
-  renderDrawerCategories();
-  renderSubcategoryFilterChips();
-  populateMgmtCategories();
-  updateCartUI();
-  updateWishlistCount();
-  updateMgmtLiveBadge();
-  updateMgmtOrdersCount();
-  setupEventListeners();
+  try {
+    renderHomeCategories();
+    renderCategoryQuickGrid();
+    renderProducts();
+    renderDrawerCategories();
+    renderSubcategoryFilterChips();
+    populateMgmtCategories();
+    updateCartUI();
+    updateWishlistCount();
+    updateMgmtLiveBadge();
+    updateMgmtOrdersCount();
+    setupEventListeners();
+  } catch (errInit) {
+    console.warn('Initial render non-fatal notice:', errInit);
+  }
 
   // Immediately fetch latest live products from cloud without blocking on static fallback
   await syncStoreFromCloud(false, false);
@@ -1543,8 +1547,8 @@ function updateCartUI() {
     if (subtotalElem) subtotalElem.textContent = formatINR(0);
     if (totalElem) totalElem.textContent = formatINR(0);
     if (discountRow) discountRow.style.display = 'none';
-    if (shippingStatus) shippingStatus.innerHTML = `Add <strong>${formatINR(FREE_SHIPPING_THRESHOLD_INR)}</strong> more for <strong>Free Delivery across India</strong>`;
-    if (shippingFill) shippingFill.style.width = '0%';
+    if (shippingStatus) shippingStatus.innerHTML = '✨ <strong>100% Handcrafted</strong> • Safe Doorstep Delivery Across India • Velvet Box Included';
+    if (shippingFill) shippingFill.style.width = '100%';
     return;
   }
 
