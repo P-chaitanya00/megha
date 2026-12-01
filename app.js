@@ -341,7 +341,8 @@ function saveProductsLocalOnly() {
   try {
     localStorage.setItem('gnapakalu_products', JSON.stringify(PRODUCTS));
   } catch (errQuota) {
-    console.warn('localStorage quota exceeded or blocked; maintaining in-memory:', errQuota);
+    console.warn('localStorage quota exceeded or blocked; clearing stale cache:', errQuota);
+    try { localStorage.removeItem('gnapakalu_products'); } catch (e) {}
   }
   renderProducts();
   renderDrawerCategories();
@@ -380,11 +381,26 @@ async function syncStoreFromCloud(isUserInitiated = false, includeOwnerData = fa
     let cloudData = null;
     const needOwner = includeOwnerData || isUserInitiated || (typeof isOwnerAuthenticated !== 'undefined' && isOwnerAuthenticated);
 
-    // 1. For normal customers, fetch ONLY products directly from GitHub Gist CDN (0 serverless/hosting bandwidth)
-    if (!needOwner) {
+    // 1. Primary: Same-origin Cloudflare Edge-cached API (works on ALL Indian ISPs, browsers & devices, zero stale cache on upload)
+    try {
+      const apiUrl = needOwner
+        ? (CLOUD_SYNC_API + '?t=' + Date.now())
+        : (CLOUD_SYNC_API + '?scope=products&t=' + Date.now());
+      const res = await fetch(apiUrl, { cache: 'no-store' });
+      if (res.ok) {
+        const json = await res.json();
+        if (json.success && Array.isArray(json.products) && json.products.length > 0) {
+          cloudData = json;
+        }
+      }
+    } catch (e) {
+      console.warn('API sync endpoint fallback:', e);
+    }
+
+    // 2. Fallback: Direct GitHub Gist CDN raw products (when !needOwner)
+    if (!cloudData && !needOwner) {
       try {
-        const cacheBucket = Math.floor(Date.now() / 60000); // refreshes every 60s without hammering origin
-        const rawRes = await fetch(CLOUD_PRODUCTS_RAW_URL + '?v=' + cacheBucket);
+        const rawRes = await fetch(CLOUD_PRODUCTS_RAW_URL + '?v=' + Date.now(), { cache: 'no-store' });
         if (rawRes.ok) {
           const rawProducts = await rawRes.json();
           if (Array.isArray(rawProducts) && rawProducts.length > 0) {
@@ -396,22 +412,7 @@ async function syncStoreFromCloud(isUserInitiated = false, includeOwnerData = fa
       }
     }
 
-    // 2. For Owner Portal (orders + PIN + instant uncached products) or fallback, try Serverless API
-    if (!cloudData && needOwner) {
-      try {
-        const res = await fetch(CLOUD_SYNC_API + '?t=' + Date.now(), { cache: 'no-store' });
-        if (res.ok) {
-          const json = await res.json();
-          if (json.success) {
-            cloudData = json;
-          }
-        }
-      } catch (e) {
-        console.warn('API sync endpoint fallback to Gist:', e);
-      }
-    }
-
-    // 3. Direct GitHub Gist API fallback (only if CDN & API both failed)
+    // 3. Fallback: Direct GitHub Gist API
     if (!cloudData) {
       try {
         const gRes = await fetch(CLOUD_GIST_URL + '?t=' + Date.now(), { cache: 'no-store' });
@@ -486,7 +487,8 @@ async function syncStoreFromCloud(isUserInitiated = false, includeOwnerData = fa
         try {
           localStorage.setItem('gnapakalu_products', JSON.stringify(PRODUCTS));
         } catch (errQuota) {
-          console.warn('localStorage quota reached when caching cloud products:', errQuota);
+          console.warn('localStorage quota reached when caching cloud products; clearing stale cache:', errQuota);
+          try { localStorage.removeItem('gnapakalu_products'); } catch (e) {}
         }
 
         renderProducts();
@@ -799,10 +801,13 @@ async function initStore() {
   updateMgmtOrdersCount();
   setupEventListeners();
 
-  // If local products are missing or have only default dummy items, load static products.json immediately
+  // Immediately fetch latest live products from cloud without blocking on static fallback
+  await syncStoreFromCloud(false, false);
+
+  // Only if cloud sync failed and we still have only default dummy items, fall back to static products.json
   if (!PRODUCTS || PRODUCTS.length <= 6) {
     try {
-      const pRes = await fetch('products.json?v=20261201');
+      const pRes = await fetch('products.json?v=20261201_cf');
       if (pRes.ok) {
         const staticList = await pRes.json();
         if (Array.isArray(staticList) && staticList.length > 0) {
@@ -814,8 +819,6 @@ async function initStore() {
       console.warn('products.json pre-load notice:', errStatic);
     }
   }
-
-  syncStoreFromCloud(false, false);
 }
 
 if (document.readyState === 'loading') {
@@ -824,10 +827,10 @@ if (document.readyState === 'loading') {
   initStore();
 }
 
-// Auto-sync products (via free GitHub CDN) when user returns to tab after > 3 minutes
+// Auto-sync products when user returns to tab after > 30 seconds
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    if (Date.now() - lastCloudSyncTime > 180000) {
+    if (Date.now() - lastCloudSyncTime > 30000) {
       syncStoreFromCloud(false, false);
     }
   }
@@ -3270,8 +3273,8 @@ async function handleMgmtImageUpload(e) {
   }
 
   try {
-    // Compress immediately client-side for rapid rendering
-    const compressedDataUrl = await compressImageFile(file, 700, 700, 0.75);
+    // Compress immediately client-side for rapid loading across all mobile devices
+    const compressedDataUrl = await compressImageFile(file, 550, 550, 0.65);
     mgmtUploadedImageDataUrl = compressedDataUrl;
     showMgmtImagePreview(compressedDataUrl);
 

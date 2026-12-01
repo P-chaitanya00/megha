@@ -40,24 +40,39 @@ async function fetchGist() {
   return await response.json();
 }
 
-async function loadGistFileContent(fileObj) {
+const CACHE_KEY_URL = 'https://gnapakalubymegha.in/__edge_cache/products_v2';
+
+async function getEdgeCache() {
+  try {
+    if (typeof caches !== 'undefined' && caches.default) {
+      return caches.default;
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function loadGistFileRawText(fileObj) {
   if (!fileObj) return null;
   if (!fileObj.truncated && fileObj.content) {
-    try { return JSON.parse(fileObj.content); } catch (e) {}
+    return fileObj.content;
   }
   if (fileObj.raw_url) {
     try {
       const rawRes = await fetch(fileObj.raw_url, { cache: 'no-store' });
       if (rawRes.ok) {
-        return await rawRes.json();
+        return await rawRes.text();
       }
     } catch (re) {
-      console.warn('Raw url fetch error for', fileObj.filename, re);
+      console.warn('Raw url text fetch error for', fileObj.filename, re);
     }
   }
-  if (fileObj.content) {
-    try { return JSON.parse(fileObj.content); } catch (e) {}
-  }
+  return fileObj.content || null;
+}
+
+async function loadGistFileContent(fileObj) {
+  const txt = await loadGistFileRawText(fileObj);
+  if (!txt) return null;
+  try { return JSON.parse(txt); } catch (e) {}
   return null;
 }
 
@@ -85,6 +100,50 @@ async function handleSyncProducts(request) {
 
   if (method === 'GET') {
     try {
+      const reqUrl = new URL(request.url);
+      const scope = reqUrl.searchParams.get('scope');
+      const edgeCache = await getEdgeCache();
+
+      // Fast zero-CPU-overhead path for customer storefront product loading
+      if (scope === 'products') {
+        if (edgeCache) {
+          const cached = await edgeCache.match(CACHE_KEY_URL);
+          if (cached) {
+            const cachedText = await cached.text();
+            return new Response(cachedText, {
+              status: 200,
+              headers: { ...NO_CACHE_HEADERS, 'Content-Type': 'application/json', 'X-Edge-Cache': 'HIT' }
+            });
+          }
+        }
+
+        const gistData = await fetchGist();
+        const files = gistData.files || {};
+        let rawText = (await loadGistFileRawText(files[FILE_PRODUCTS])) || '[]';
+        rawText = rawText.trim();
+        if (!rawText.startsWith('[') || !rawText.endsWith(']')) {
+          rawText = '[]';
+        }
+        const payload = `{"success":true,"products":${rawText}}`;
+
+        if (edgeCache && rawText !== '[]') {
+          try {
+            await edgeCache.put(
+              CACHE_KEY_URL,
+              new Response(payload, {
+                status: 200,
+                headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=120' }
+              })
+            );
+          } catch (ce) {}
+        }
+
+        return new Response(payload, {
+          status: 200,
+          headers: { ...NO_CACHE_HEADERS, 'Content-Type': 'application/json', 'X-Edge-Cache': 'MISS' }
+        });
+      }
+
       const gistData = await fetchGist();
       const files = gistData.files || {};
 
@@ -118,14 +177,26 @@ async function handleSyncProducts(request) {
 
       if (body.action === 'add_product' && body.product) {
         const gistData = await fetchGist();
-        const existingProducts = (await loadGistFileContent(gistData.files && gistData.files[FILE_PRODUCTS])) || [];
-        const idx = existingProducts.findIndex(p => p.id === body.product.id);
-        if (idx !== -1) {
-          existingProducts[idx] = body.product;
+        const rawText = ((await loadGistFileRawText(gistData.files && gistData.files[FILE_PRODUCTS])) || '').trim();
+        const prodIdToken = `"id":${JSON.stringify(body.product.id)}`;
+        if (rawText.startsWith('[') && rawText.endsWith(']') && !rawText.includes(prodIdToken)) {
+          const rest = rawText.slice(1).trim();
+          const newItemStr = JSON.stringify(body.product);
+          filesToPatch[FILE_PRODUCTS] = {
+            content: rest === ']' ? `[${newItemStr}]` : `[${newItemStr},${rest}`
+          };
         } else {
-          existingProducts.unshift(body.product);
+          let existingProducts = [];
+          try { existingProducts = JSON.parse(rawText || '[]'); } catch (e) {}
+          if (!Array.isArray(existingProducts)) existingProducts = [];
+          const idx = existingProducts.findIndex(p => p.id === body.product.id);
+          if (idx !== -1) {
+            existingProducts[idx] = body.product;
+          } else {
+            existingProducts.unshift(body.product);
+          }
+          filesToPatch[FILE_PRODUCTS] = { content: JSON.stringify(existingProducts) };
         }
-        filesToPatch[FILE_PRODUCTS] = { content: JSON.stringify(existingProducts) };
       } else if (body.action === 'update_product' && body.product) {
         const gistData = await fetchGist();
         const existingProducts = (await loadGistFileContent(gistData.files && gistData.files[FILE_PRODUCTS])) || [];
@@ -216,6 +287,13 @@ async function handleSyncProducts(request) {
 
       if (!patchResponse.ok) {
         throw new Error(`GitHub Gist update error: ${patchResponse.status}`);
+      }
+
+      if (filesToPatch[FILE_PRODUCTS]) {
+        const edgeCache = await getEdgeCache();
+        if (edgeCache) {
+          try { await edgeCache.delete(CACHE_KEY_URL); } catch (ce) {}
+        }
       }
 
       return jsonResponse({
