@@ -2387,7 +2387,7 @@ async function submitCustomerOrder(event) {
     return false;
   }
 
-  const submitBtn = document.getElementById('checkoutSubmitBtn');
+  const submitBtn = document.getElementById('btnPlaceOrder') || document.getElementById('checkoutSubmitBtn');
   const origBtnContent = submitBtn ? submitBtn.innerHTML : '<span>Verify Payment & Place Order</span>';
   if (submitBtn) {
     submitBtn.innerHTML = '<span>⏳ Saving Order & UTR to Portal...</span>';
@@ -2498,18 +2498,20 @@ async function submitCustomerOrder(event) {
     }));
   } catch (e) {}
 
-  // 4. Deduct Stock safely
+  // 4. Deduct Stock safely (ultra-lightweight per-product stock sync, never pushes 3.75MB array on checkout)
   try {
+    const updatedStocks = [];
     orderedItemsBackup.forEach(cartItem => {
       const baseId = cartItem.productId || (typeof cartItem.id === 'string' ? cartItem.id.split('_')[0] : String(cartItem.id || ''));
       const prod = PRODUCTS.find(p => String(p.id) === String(baseId) || String(p.id) === String(cartItem.id));
       if (prod) {
         const currentStock = (typeof prod.stock === 'number') ? prod.stock : 10;
         prod.stock = Math.max(0, currentStock - (cartItem.qty || 1));
+        updatedStocks.push({ id: prod.id, stock: prod.stock });
       }
     });
-    saveProducts();
-    renderProducts();
+    saveProductsLocalOnly();
+    updatedStocks.forEach(s => syncStockToCloud(s.id, s.stock));
   } catch (errStock) {
     console.warn('Stock update non-fatal error:', errStock);
   }
@@ -3281,28 +3283,6 @@ async function handleMgmtImageUpload(e) {
     const compressedDataUrl = await compressImageFile(file, 550, 550, 0.65);
     mgmtUploadedImageDataUrl = compressedDataUrl;
     showMgmtImagePreview(compressedDataUrl);
-
-    // Upload to Freeimage CDN in background for clean short CDN URL
-    const formData = new FormData();
-    formData.append('key', '6d207e02198a847aa98d0a2a901485a5');
-    formData.append('action', 'upload');
-    formData.append('source', compressedDataUrl);
-    formData.append('format', 'json');
-
-    fetch('https://freeimage.host/api/1/upload', {
-      method: 'POST',
-      body: formData
-    })
-      .then(r => r.json())
-      .then(data => {
-        if (data && data.image && data.image.url) {
-          mgmtUploadedImageDataUrl = data.image.url;
-          console.log('Image uploaded to CDN:', data.image.url);
-        }
-      })
-      .catch(err => {
-        console.warn('CDN upload fallback to compressed image:', err);
-      });
 
     const urlInput = document.getElementById('mgmtProdImageUrl');
     if (urlInput) urlInput.value = '';

@@ -1088,6 +1088,8 @@ a {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem;
   margin-bottom: 0.4rem;
 }
 
@@ -3657,6 +3659,8 @@ a {
   font-weight: 700;
   padding: 0.15rem 0.45rem;
   border-radius: var(--radius-full);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .stock-indicator-live.in-stock {

@@ -147,23 +147,23 @@ async function handleSyncProducts(request) {
       const gistData = await fetchGist();
       const files = gistData.files || {};
 
-      const productsData = await loadGistFileContent(files[FILE_PRODUCTS]);
+      let rawProductsText = ((await loadGistFileRawText(files[FILE_PRODUCTS])) || '[]').trim();
+      if (!rawProductsText.startsWith('[') || !rawProductsText.endsWith(']')) {
+        rawProductsText = '[]';
+      }
       const ordersData = await loadGistFileContent(files[FILE_ORDERS]);
       const settingsData = await loadGistFileContent(files[FILE_SETTINGS]);
 
-      const products = Array.isArray(productsData) ? productsData : [];
       const rawOrders = Array.isArray(ordersData) ? ordersData : [];
       const orders = rawOrders.filter(o => !isLegacyPreTodayOrder(o));
       const settings = (settingsData && typeof settingsData === 'object') ? settingsData : { pin: '1234' };
       const currentPin = (settings && typeof settings.pin === 'string' && settings.pin.trim().length >= 4) ? settings.pin.trim() : '1234';
 
-      return jsonResponse({
-        success: true,
-        products,
-        orders,
-        pin: currentPin,
-        settings
-      }, 200, NO_CACHE_HEADERS);
+      const payload = `{"success":true,"products":${rawProductsText},"orders":${JSON.stringify(orders)},"pin":${JSON.stringify(currentPin)},"settings":${JSON.stringify(settings)}}`;
+      return new Response(payload, {
+        status: 200,
+        headers: { ...NO_CACHE_HEADERS, 'Content-Type': 'application/json' }
+      });
     } catch (error) {
       console.error('Error fetching cloud store data:', error);
       return jsonResponse({ success: false, error: error.message || 'Failed to fetch cloud store data' }, 500, NO_CACHE_HEADERS);
